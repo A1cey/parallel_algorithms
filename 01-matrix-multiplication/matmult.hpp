@@ -1,6 +1,10 @@
 #pragma once
 
 #include <cstddef>
+#include <kamping/v2/cart.hpp>
+#include <kamping/v2/collectives/allgather.hpp>
+#include <kamping/v2/collectives/gather.hpp>
+#include <kamping/v2/p2p/sendrecv_replace.hpp>
 #include <range/v3/range/access.hpp>
 #include <range/v3/view/subrange.hpp>
 #include <vector>
@@ -49,9 +53,9 @@ void mat_mult_add(A &&a, B &&b, C &&c, std::size_t n) {
 
   // TODO: Implement sequential matrix multiplication, adding the result to c.
 
-  for (size_t i = 0; i < n; i++) {
-    for (size_t k = 0; k < n; k++) {
-      for (size_t j = 0; j < n; j++) {
+  for (std::size_t i = 0; i < n; i++) {
+    for (std::size_t k = 0; k < n; k++) {
+      for (std::size_t j = 0; j < n; j++) {
         c[i * n + j] += a[i * n + k] * b[k * n + j];
       }
     }
@@ -105,28 +109,26 @@ void block_mat_mult_add(A &&a, B &&b, C &&c, std::size_t n, std::size_t m,
   // Hint: mat_mult_add accepts any random access range, e.g., a view on a
   // single block.
 
-
   // index of a block(row,col) = (row * block_cols + col) * block_size
   // where block_cols = num of block columns in matrix -> A: m, B: n, C: n
   // block_size = length of block in array -> block_side^2
 
-  const size_t block_size = block_side * block_side;
+  const std::size_t block_size = block_side * block_side;
 
-  for (size_t i = 0; i < n; i++) {
-    for (size_t j = 0; j < n; j++) {
-      const auto c_block_start = ranges::begin(c) + (i * n + j) * block_size;
-      auto c_block =
-          ranges::subrange(c_block_start, c_block_start + block_size);
+  auto block = [&](std::size_t idx, auto &range) {
+    auto start =
+        ranges::begin(range) + static_cast<std::ptrdiff_t>(idx * block_size);
+    return ranges::subrange(start,
+                            start + static_cast<std::ptrdiff_t>(block_size));
+  };
 
-      for (size_t k = 0; k < m; k++) {
-        const auto a_block_start = ranges::begin(a) + (i * m + k) * block_size;
-        const auto a_block =
-            ranges::subrange(a_block_start, a_block_start + block_size);
+  for (std::size_t i = 0; i < n; i++) {
+    for (std::size_t j = 0; j < n; j++) {
+      auto c_block = block(i * n + j, c);
 
-        const auto b_block_start = ranges::begin(b) + (k * n + j) * block_size;
-        const auto b_block =
-            ranges::subrange(b_block_start, b_block_start + block_size);
-
+      for (std::size_t k = 0; k < m; k++) {
+        const auto a_block = block(i * m + k, a);
+        const auto b_block = block(k * n + j, b);
         mat_mult_add(a_block, b_block, c_block, block_side);
       }
     }
@@ -251,6 +253,24 @@ void dist_mat_mult_add_simple(A &&a_local, B &&b_local, C &&c_local,
   // communicators, you may not need all three.
   // Hint: the block matrix multiplication function implemented above might be
   // useful here.
+
+  namespace v2 = kamping::v2;
+
+  using value_type = ranges::range_value_t<A>;
+  const std::size_t block_size = local_n * local_n;
+  const std::size_t q =
+      static_cast<std::size_t>(row_comm.size()); // sqrt(p) / row-/col-len
+
+  // get the entire row and column
+  std::vector<value_type> a_row(q * block_size);
+  std::vector<value_type> b_col(q * block_size);
+
+  v2::allgather(a_local, a_row, row_comm);
+  v2::allgather(b_local, b_col, col_comm);
+
+  // C(i,j) += A(i,k) * B(k,j): block mul of a 1xq matrix with a qx1 matrix
+  // resulting in a 1x1 matrix.
+  block_mat_mult_add(a_row, b_col, c_local, 1, q, local_n);
 }
 
 /// @brief Implementation of distributed matrix multiplication using Cannon's
@@ -306,4 +326,46 @@ void dist_mat_mult_add_cannon(A &&a_local, B &&b_local, C &&c_local,
   // Remember that a_local and b_local must not be modified.
   // Hint: in each step, every process multiplies two local blocks, so the
   // local matrix multiplication mat_mult_add is useful here.
+
+  namespace v2 = kamping::v2;
+
+  using value_type = ranges::range_value_t<A>;
+  const std::size_t block_size = local_n * local_n;
+  const int q = row_comm.size(); // sqrt(p) / row-/col-len
+
+  std::vector<value_type> a_buf(block_size);
+  std::vector<value_type> b_buf(block_size);
+  ranges::copy(a_local, a_buf.begin());
+  ranges::copy(b_local, b_buf.begin());
+
+  auto shift = [&](std::vector<value_type> &buf, int dim, int disp) {
+    auto [source, dest] = v2::cart_shift(cart_comm, dim, disp);
+    v2::sendrecv_replace(buf, dest, source, cart_comm);
+  };
+  auto shift_row_left = [&](int step) { shift(a_buf, 1, -step); };
+  auto shift_col_up = [&](int step) { shift(b_buf, 0, -step); };
+
+  // Initial alignment (skipped for col/row 0 because it would shift by 0 which
+  // is unnecessary)
+  int coords[2];
+  MPI_Cart_coords(cart_comm.mpi_handle(), cart_comm.rank(), 2, coords);
+  const int curr_row = coords[0];
+  const int curr_col = coords[1];
+
+  if (curr_row != 0) {
+    shift_row_left(curr_row);
+  }
+  if (curr_col != 0) {
+    shift_col_up(curr_col);
+  }
+
+  // mul_add and shift loop
+  for (int i = 1; i < q; i++) {
+    mat_mult_add(a_buf, b_buf, c_local, local_n);
+    shift_row_left(1);
+    shift_col_up(1);
+  }
+
+  // final mul_add
+  mat_mult_add(a_buf, b_buf, c_local, local_n);
 }
